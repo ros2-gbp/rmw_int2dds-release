@@ -32,6 +32,7 @@
 #include "rmw_int2dds_cpp/identifier.hpp"
 #include "rmw_int2dds_cpp/types.hpp"
 #include "waitset_registry.hpp"  // NOLINT(build/include_subdir)
+#include "../common/listeners.hpp"  // NOLINT(build/include_subdir)
 
 namespace
 {
@@ -174,65 +175,11 @@ subscription_has_data(rmw_int2dds_cpp::SubscriptionData * sub_data)
   bool has_cached_data = false;
   Int2DdsRet cache_ret = int2dds_datareader_has_data(
     sub_data->datareader, &has_cached_data);
-  if (cache_ret != INT2DDS_RET_OK || !has_cached_data) {
-    return false;
-  }
-  if (!sub_data->ignore_local_publications || sub_data->node_data == nullptr) {
-    return true;
-  }
-  // ignore_local_publications drops same-node samples at take time, not on
-  // reception, so the reader keeps a DATA_AVAILABLE trigger for a local sample
-  // this subscription will discard. That wakes rmw_wait on the local sample, and
-  // a sibling subscription that must receive it can be reported not-ready before
-  // its own copy is cached. Drain the leading local samples here -- they would be
-  // dropped on take anyway: peek each front sample's origin, take-and-drop it only
-  // when it is local, and stop at the first genuinely remote sample (left in the
-  // cache for the application). Draining clears the trigger, so a local-only queue
-  // leaves this subscription not-ready and rmw_wait blocks until real data
-  // arrives. read/take share take_buffer_mutex with rmw_take so the application's
-  // take never interleaves; the lock order (buffer then node) matches rmw_take.
-  constexpr size_t kPeekBufferSize = 64 * 1024;
-  std::lock_guard<std::mutex> buffer_lock(sub_data->take_buffer_mutex);
-  if (sub_data->take_buffer.size() < kPeekBufferSize) {
-    sub_data->take_buffer.resize(kPeekBufferSize);
-  }
-  for (;; ) {
-    uintptr_t peek_size = 0;
-    Int2DdsSampleInfo info;
-    Int2DdsRet read_ret = int2dds_datareader_read_serialized_w_info(
-      sub_data->datareader, sub_data->take_buffer.data(), sub_data->take_buffer.size(),
-      &peek_size, &info);
-    if (read_ret == INT2DDS_RET_NO_DATA) {
-      return false;  // only local samples were queued; all drained
-    }
-    if (read_ret != INT2DDS_RET_OK) {
-      return true;  // cannot inspect (e.g. sample larger than buffer): never hide data
-    }
-    bool local = false;
-    {
-      std::lock_guard<std::mutex> node_lock(sub_data->node_data->entities_mutex);
-      for (const auto & pub_gid : sub_data->node_data->publishers) {
-        if (memcmp(
-            pub_gid.data, info.publication_handle, sizeof(info.publication_handle)) == 0)
-        {
-          local = true;
-          break;
-        }
-      }
-    }
-    if (!local) {
-      return true;  // genuine remote data is pending (not consumed)
-    }
-    uintptr_t take_size = 0;
-    Int2DdsSampleInfo take_info;
-    Int2DdsRet take_ret = int2dds_datareader_take_serialized_w_info(
-      sub_data->datareader, sub_data->take_buffer.data(), sub_data->take_buffer.size(),
-      &take_size, &take_info);
-    if (take_ret != INT2DDS_RET_OK) {
-      return true;  // could not drop the local sample: never hide data
-    }
-    // Loop to inspect the next front sample.
-  }
+  // Readiness only. With ignore_local_publications a same-node sample still makes
+  // the subscription ready; rmw_take takes it and drops it (is_local_publication).
+  // Inspecting samples here would change them: a read marks the sample READ, and a
+  // NOT_READ take then removes a different sample than the one inspected.
+  return cache_ret == INT2DDS_RET_OK && has_cached_data;
 }
 
 /// Check if a guard condition is triggered
@@ -311,13 +258,49 @@ client_has_response(const rmw_int2dds_cpp::ClientData * cli_data)
   return false;
 }
 
-/// Check if an event status condition is triggered
+/// Guard of an event the int2dds listener reports, or nullptr for the
+/// incompatible type events, which are waited on through the entity's
+/// StatusCondition (see EventState).
+Int2DdsGuardCondition *
+event_guard(const rmw_int2dds_cpp::EventData * event_data)
+{
+  const int index = rmw_int2dds_cpp::listener_event_index(event_data->event_type);
+  if (index < 0 || event_data->entity_data == nullptr) {
+    return nullptr;
+  }
+  if (event_data->is_publisher) {
+    auto * pub_data = static_cast<rmw_int2dds_cpp::PublisherData *>(event_data->entity_data);
+    std::lock_guard<std::mutex> lock(pub_data->event_state_mutex);
+    return pub_data->event_states[index].guard;
+  }
+  auto * sub_data = static_cast<rmw_int2dds_cpp::SubscriptionData *>(event_data->entity_data);
+  std::lock_guard<std::mutex> lock(sub_data->event_state_mutex);
+  return sub_data->event_states[index].guard;
+}
+
+/// Check if an event is ready. An event the listener reports is ready while its
+/// guard is raised; rmw_take_event lowers it. An incompatible type event is
+/// ready while its status is set on the entity.
 bool
 event_is_triggered(const rmw_event_t * event)
 {
   auto * event_data = static_cast<rmw_int2dds_cpp::EventData *>(event->data);
   if (event_data == nullptr) {
     return false;
+  }
+
+  const int index = rmw_int2dds_cpp::listener_event_index(event_data->event_type);
+  if (index >= 0) {
+    if (event_data->entity_data == nullptr) {
+      return false;
+    }
+    // EventState::raised mirrors the guard's trigger value.
+    if (event_data->is_publisher) {
+      auto * pub_data = static_cast<rmw_int2dds_cpp::PublisherData *>(event_data->entity_data);
+      return pub_data->event_states[index].raised.load();
+    }
+    auto * sub_data = static_cast<rmw_int2dds_cpp::SubscriptionData *>(event_data->entity_data);
+    return sub_data->event_states[index].raised.load();
   }
 
   uint32_t target_mask = event_type_to_status_mask(event_data->event_type);
@@ -338,12 +321,6 @@ event_is_triggered(const rmw_event_t * event)
     if (sub_data == nullptr || sub_data->datareader == nullptr) {
       return false;
     }
-#ifdef RMW_INT2DDS_HAS_MATCHED_EVENT
-    if (event_data->event_type == RMW_EVENT_SUBSCRIPTION_MATCHED) {
-      std::lock_guard<std::mutex> lock(sub_data->matched_mutex);
-      return sub_data->matched_changed;
-    }
-#endif
     ret = int2dds_datareader_get_status_changes(sub_data->datareader, &status_changes);
   }
 
@@ -476,7 +453,8 @@ any_entity_ready(
   const rmw_guard_conditions_t * guard_conditions,
   const rmw_services_t * services,
   const rmw_clients_t * clients,
-  const rmw_events_t * events)
+  const rmw_events_t * events,
+  bool poll_event_status = true)
 {
   if (subscriptions != nullptr) {
     for (size_t i = 0; i < subscriptions->subscriber_count; ++i) {
@@ -528,9 +506,10 @@ any_entity_ready(
     for (size_t i = 0; i < events->event_count; ++i) {
       if (events->events[i] != nullptr) {
         auto * event = static_cast<rmw_event_t *>(events->events[i]);
-        if (event->implementation_identifier == rmw_int2dds_cpp::implementation_identifier &&
-          event_is_triggered(event))
-        {
+        if (event->implementation_identifier != rmw_int2dds_cpp::implementation_identifier) {
+          continue;
+        }
+        if (poll_event_status && event_is_triggered(event)) {
           return true;
         }
       }
@@ -612,6 +591,9 @@ ensure_guard_attached(
 
   if (int2dds_waitset_attach_guardcondition(ws_data->waitset, guard) == INT2DDS_RET_OK) {
     ws_data->attached_guards.emplace(guard, ws_data->attach_generation);
+    // The core guard calls back only the wait set that attached it last, so
+    // also register this wait set's wake guard for the guard's triggers.
+    rmw_int2dds_cpp::guard_waiter_add(guard, ws_data->wake_guard);
     return true;
   }
   return false;
@@ -628,6 +610,11 @@ detach_stale_attachments(rmw_int2dds_cpp::WaitSetData * ws_data)
     it != ws_data->attached_conditions.end(); )
   {
     if (it->second != generation) {
+      auto sub_it = ws_data->attached_subscriptions.find(it->first);
+      if (sub_it != ws_data->attached_subscriptions.end()) {
+        rmw_int2dds_cpp::data_waiter_remove(sub_it->second, ws_data->wake_guard);
+        ws_data->attached_subscriptions.erase(sub_it);
+      }
       int2dds_waitset_detach_statuscondition(ws_data->waitset, it->first);
       it = ws_data->attached_conditions.erase(it);
     } else {
@@ -637,6 +624,7 @@ detach_stale_attachments(rmw_int2dds_cpp::WaitSetData * ws_data)
 
   for (auto it = ws_data->attached_guards.begin(); it != ws_data->attached_guards.end(); ) {
     if (it->second != generation) {
+      rmw_int2dds_cpp::guard_waiter_remove(it->first, ws_data->wake_guard);
       int2dds_waitset_detach_guardcondition(ws_data->waitset, it->first);
       it = ws_data->attached_guards.erase(it);
     } else {
@@ -676,8 +664,15 @@ stamp_desired_attachments(
           bool ready = ensure_status_condition_mask(
             sub_data->datareader, &sub_data->status_condition, INT2DDS_STATUS_DATA_AVAILABLE);
           if (ready && sub_data->status_condition != nullptr) {
-            all_attached =
-              ensure_condition_attached(ws_data, sub_data->status_condition) && all_attached;
+            Int2DdsStatusCondition * condition = sub_data->status_condition;
+            const bool attached_now = ws_data->attached_conditions.count(condition) == 0;
+            const bool attached = ensure_condition_attached(ws_data, condition);
+            if (attached && ws_data->attached_subscriptions.count(condition) == 0) {
+              // The core condition wakes only the wait set that attached it last.
+              ws_data->attached_subscriptions.emplace(condition, sub_data);
+              rmw_int2dds_cpp::data_waiter_add(sub_data, ws_data->wake_guard, attached_now);
+            }
+            all_attached = attached && all_attached;
           } else {
             all_attached = false;
           }
@@ -773,6 +768,16 @@ stamp_desired_attachments(
         continue;
       }
       auto * event_data = static_cast<rmw_int2dds_cpp::EventData *>(event->data);
+      if (event_data != nullptr &&
+        rmw_int2dds_cpp::listener_event_index(event_data->event_type) >= 0)
+      {
+        // Only the event guard: the entity's StatusCondition is shared with its
+        // data and its other events, and would wake this wait for statuses that
+        // are not this event's.
+        Int2DdsGuardCondition * guard = event_guard(event_data);
+        all_attached = guard != nullptr && ensure_guard_attached(ws_data, guard) && all_attached;
+        continue;
+      }
       Int2DdsStatusCondition * status_condition = refresh_event_status_condition(event_data);
       if (status_condition != nullptr) {
         all_attached = ensure_condition_attached(ws_data, status_condition) && all_attached;
@@ -798,6 +803,53 @@ stamp_desired_attachments(
     ws_data->cached_clients.clear();
     ws_data->cached_events.clear();
   }
+}
+
+// True when rmw_wait left at least one entry set, i.e. something is reported ready.
+bool
+any_entry_left(
+  const rmw_subscriptions_t * subscriptions,
+  const rmw_guard_conditions_t * guard_conditions,
+  const rmw_services_t * services,
+  const rmw_clients_t * clients,
+  const rmw_events_t * events)
+{
+  if (subscriptions != nullptr) {
+    for (size_t i = 0; i < subscriptions->subscriber_count; ++i) {
+      if (subscriptions->subscribers[i] != nullptr) {
+        return true;
+      }
+    }
+  }
+  if (guard_conditions != nullptr) {
+    for (size_t i = 0; i < guard_conditions->guard_condition_count; ++i) {
+      if (guard_conditions->guard_conditions[i] != nullptr) {
+        return true;
+      }
+    }
+  }
+  if (services != nullptr) {
+    for (size_t i = 0; i < services->service_count; ++i) {
+      if (services->services[i] != nullptr) {
+        return true;
+      }
+    }
+  }
+  if (clients != nullptr) {
+    for (size_t i = 0; i < clients->client_count; ++i) {
+      if (clients->clients[i] != nullptr) {
+        return true;
+      }
+    }
+  }
+  if (events != nullptr) {
+    for (size_t i = 0; i < events->event_count; ++i) {
+      if (events->events[i] != nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -875,8 +927,12 @@ rmw_wait(
   // under load - this skips the attach/wait/detach round trip entirely, which
   // also avoids leaving a stale trigger flag behind on the wait set.
   const auto pre_scan_t0 = std::chrono::steady_clock::now();
-  const bool data_already_ready =
-    any_entity_ready(subscriptions, guard_conditions, services, clients, events);
+  // A blocking wait does not need the event poll here: an event whose guard is raised
+  // (or whose StatusCondition is triggered, for the incompatible type events) keeps its
+  // attached condition triggered, so WaitSet::wait returns at once and the post-wait scan
+  // reports it. A zero-timeout call has no wait, so it polls everything.
+  const bool data_already_ready = any_entity_ready(
+    subscriptions, guard_conditions, services, clients, events, timeout_ns == 0);
   if (profile) {
     ready_elapsed_us = elapsed_us(pre_scan_t0, std::chrono::steady_clock::now());
   }
@@ -934,6 +990,11 @@ rmw_wait(
       }
       ws_data->cache_cv.notify_all();
 
+      // Lower the wake guard before blocking. A guard raised before this point is
+      // still seen through the guard itself, which stays attached here; one raised
+      // after it raises the wake guard again and ends the wait.
+      (void)int2dds_guardcondition_set_trigger_value(ws_data->wake_guard, false);
+
       // waitset_wait_ex_ns was consolidated into wait_ex_ns, which returns the triggered
       // conditions; the scan below re-checks conditions itself, so free the sequence.
       const auto wait_t0 = std::chrono::steady_clock::now();
@@ -949,14 +1010,10 @@ rmw_wait(
       // Attachments stay in place for the next call; they are only rebuilt
       // when the entity set changes or an entity is destroyed.
 
-      // A wake with nothing genuinely ready happens when an ignore_local
-      // subscription's DATA_AVAILABLE trigger was already latched for a local
-      // sample: the readiness scan drains and rejects that sample, but the wake
-      // itself already returned. Returning here would report a sibling
-      // subscription not-ready before its own copy is cached. Bounded-poll the
-      // readiness scan until something is ready or the caller's timeout elapses.
-      // The scan drains freshly-arrived local samples each pass, so this cannot
-      // spin on a latched trigger, and the hard deadline bounds it absolutely.
+      // A wake can find nothing ready (a latched trigger whose data is already
+      // gone). Returning here would report every entity not-ready. Bounded-poll the
+      // readiness scan until something is ready or the caller's timeout elapses;
+      // the hard deadline bounds it absolutely.
       if (wait_ret == INT2DDS_RET_OK && timeout_ns > 0) {
         const auto deadline = total_t0 + std::chrono::nanoseconds(timeout_ns);
         while (!any_entity_ready(subscriptions, guard_conditions, services, clients, events)) {
@@ -1091,6 +1148,15 @@ rmw_wait(
       elapsed_us(total_t0, std::chrono::steady_clock::now()), wait_ret);
   }
 
+  // A timed or polling wait that ends with nothing ready has timed out: the wake or
+  // the pre-wait scan saw state the scan above no longer reports, such as a trigger
+  // another wait set consumed or a status bit none of the passed entities wait for.
+  // An infinite wait cannot time out, so it keeps returning RMW_RET_OK here.
+  if (timeout_ns >= 0 &&
+    !any_entry_left(subscriptions, guard_conditions, services, clients, events))
+  {
+    return RMW_RET_TIMEOUT;
+  }
   return RMW_RET_OK;
 }
 
