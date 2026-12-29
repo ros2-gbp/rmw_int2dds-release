@@ -31,11 +31,6 @@
 #include "rmw/events_statuses/matched.h"
 #endif
 
-#if __has_include("rmw/events_statuses/incompatible_type.h")
-#define RMW_INT2DDS_HAS_INCOMPATIBLE_TYPE_EVENT 1
-#include "rmw/events_statuses/incompatible_type.h"
-#endif
-
 #include "int2dds-ffi.h"  // NOLINT(build/include_subdir): vendored FFI header
 #include "rmw_int2dds_cpp/identifier.hpp"
 #include "rmw_int2dds_cpp/types.hpp"
@@ -54,9 +49,7 @@ is_supported_publisher_event(rmw_event_type_t event_type)
     case RMW_EVENT_LIVELINESS_LOST:
     case RMW_EVENT_OFFERED_DEADLINE_MISSED:
     case RMW_EVENT_OFFERED_QOS_INCOMPATIBLE:
-#ifdef RMW_INT2DDS_HAS_INCOMPATIBLE_TYPE_EVENT
     case RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE:
-#endif
 #ifdef RMW_INT2DDS_HAS_MATCHED_EVENT
     case RMW_EVENT_PUBLICATION_MATCHED:
 #endif
@@ -73,9 +66,7 @@ is_supported_subscription_event(rmw_event_type_t event_type)
     case RMW_EVENT_LIVELINESS_CHANGED:
     case RMW_EVENT_REQUESTED_DEADLINE_MISSED:
     case RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE:
-#ifdef RMW_INT2DDS_HAS_INCOMPATIBLE_TYPE_EVENT
     case RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE:
-#endif
     case RMW_EVENT_MESSAGE_LOST:
 #ifdef RMW_INT2DDS_HAS_MATCHED_EVENT
     case RMW_EVENT_SUBSCRIPTION_MATCHED:
@@ -102,10 +93,8 @@ event_type_to_status_mask(rmw_event_type_t event_type)
       return INT2DDS_STATUS_OFFERED_DEADLINE_MISSED;
     case RMW_EVENT_OFFERED_QOS_INCOMPATIBLE:
       return INT2DDS_STATUS_OFFERED_INCOMPATIBLE_QOS;
-#ifdef RMW_INT2DDS_HAS_INCOMPATIBLE_TYPE_EVENT
     case RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE:
       return INT2DDS_STATUS_OFFERED_INCOMPATIBLE_TYPE;
-#endif
 #ifdef RMW_INT2DDS_HAS_MATCHED_EVENT
     case RMW_EVENT_PUBLICATION_MATCHED:
       return INT2DDS_STATUS_PUBLICATION_MATCHED;
@@ -116,10 +105,8 @@ event_type_to_status_mask(rmw_event_type_t event_type)
       return INT2DDS_STATUS_REQUESTED_DEADLINE_MISSED;
     case RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE:
       return INT2DDS_STATUS_REQUESTED_INCOMPATIBLE_QOS;
-#ifdef RMW_INT2DDS_HAS_INCOMPATIBLE_TYPE_EVENT
     case RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE:
       return INT2DDS_STATUS_REQUESTED_INCOMPATIBLE_TYPE;
-#endif
     case RMW_EVENT_MESSAGE_LOST:
       return INT2DDS_STATUS_SAMPLE_LOST;
 #ifdef RMW_INT2DDS_HAS_MATCHED_EVENT
@@ -549,7 +536,6 @@ take_listener_event(
 rmw_ret_t
 take_incompatible_type_event(const rmw_int2dds_cpp::EventData * event_data, void * event_info)
 {
-#ifdef RMW_INT2DDS_HAS_INCOMPATIBLE_TYPE_EVENT
   auto * status = static_cast<rmw_incompatible_type_status_t *>(event_info);
   if (event_data->is_publisher) {
     auto * pub_data = static_cast<rmw_int2dds_cpp::PublisherData *>(event_data->entity_data);
@@ -577,12 +563,6 @@ take_incompatible_type_event(const rmw_int2dds_cpp::EventData * event_data, void
   status->total_count = s.total_count;
   status->total_count_change = s.total_count_change;
   return RMW_RET_OK;
-#else
-  (void)event_data;
-  (void)event_info;
-  RMW_SET_ERROR_MSG("incompatible type events are not supported");
-  return RMW_RET_UNSUPPORTED;
-#endif
 }
 
 // rmw_event_set_callback for an event the listener reports: hand the changes
@@ -645,13 +625,8 @@ set_listener_event_callback(
 bool
 is_incompatible_type_event(rmw_event_type_t event_type)
 {
-#ifdef RMW_INT2DDS_HAS_INCOMPATIBLE_TYPE_EVENT
   return event_type == RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE ||
          event_type == RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE;
-#else
-  (void)event_type;
-  return false;
-#endif
 }
 
 }  // namespace

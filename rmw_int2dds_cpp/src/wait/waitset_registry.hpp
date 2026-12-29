@@ -36,10 +36,6 @@ void waitset_registry_clean_caches();
 // access to ws_data, either by holding ws_data->lock or by having set inuse.
 void waitset_detach_all(WaitSetData * ws_data);
 
-// Takes over a destroyed guard condition instead of freeing it: rclcpp
-// destroys them while another executor thread is still scanning that set.
-void waitset_registry_retire_guard(GuardConditionData * gc_data);
-
 // A core guard condition calls back only the wait set that attached it last,
 // so a guard waited on by two wait sets would wake just one of them. Every
 // wait set therefore owns a private wake guard, registered here against each
